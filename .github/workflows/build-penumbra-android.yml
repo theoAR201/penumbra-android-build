@@ -35,6 +35,12 @@ jobs:
         with:
           ndk-version: ${{ env.NDK_VERSION }}
           cache-key: android-ndk-${{ env.NDK_VERSION }}
+        env:
+          ANDROID_SDK_ROOT: ${{ runner.tool_cache }}/android
+      - name: Accept Android licenses
+        run: |
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          yes | "${ANDROID_NDK_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
       - name: Export ANDROID_NDK_HOME
         run: |
