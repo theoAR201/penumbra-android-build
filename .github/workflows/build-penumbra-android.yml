@@ -21,7 +21,7 @@ env:
 
 jobs:
   build-penumbra-android:
-    name: Build Penumbra for Android arm64
+    name: Build Penumbra DA cdylib for Android arm64
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -79,7 +79,7 @@ jobs:
           echo "PENUMBRA_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
           echo "Cloned Penumbra at commit: $(git rev-parse HEAD)"
 
-      - name: Build Penumbra for Android arm64 (CLI binary)
+      - name: Build Penumbra FFI cdylib for Android arm64
         working-directory: ./penumbra
         env:
           CC: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang
@@ -88,10 +88,10 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang
         run: |
           set -euo pipefail
-          echo "Building for target: ${{ env.RUST_TARGET }}"
+          echo "Building penumbra-ffi for target: ${{ env.RUST_TARGET }}"
           echo "Output directory: ./target/${{ env.RUST_TARGET }}/release"
           echo "CC=$CC"
-          cargo build --target ${{ env.RUST_TARGET }} --release --verbose 2>&1
+          cargo build --package penumbra-ffi --target ${{ env.RUST_TARGET }} --release --verbose 2>&1
 
       - name: Verify build output
         working-directory: ./penumbra
@@ -102,33 +102,21 @@ jobs:
           ls -la "$OUTPUT_DIR" || true
 
           # Check for .so files (cdylib)
-          SO_FILES=$(find "$OUTPUT_DIR" -name "*.so" -type f 2>/dev/null | head -20)
+          SO_FILES=$(find "$OUTPUT_DIR" -name "libpenumbra_da.so" -type f 2>/dev/null | head -5)
           if [ -n "$SO_FILES" ]; then
-            echo "Found shared libraries:"
+            echo "Found shared library:"
             echo "$SO_FILES"
             echo "BUILD_TYPE=cdylib" >> $GITHUB_ENV
             # Copy to jniLibs format for consistency
             mkdir -p ./jniLibs/${{ env.TARGET_ABI }}
-            cp -v "$SO_FILES" ./jniLibs/${{ env.TARGET_ABI }}/
+            cp -v "$SO_FILES" ./jniLibs/${{ env.TARGET_ABI }}/libpenumbra_da.so
           else
-            # Check for binary executables
-            BIN_FILES=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -executable ! -name "*.d" ! -name "*.rlib" 2>/dev/null | head -20)
-            if [ -n "$BIN_FILES" ]; then
-              echo "Found executable binaries (not .so files):"
-              echo "$BIN_FILES"
-              echo "BUILD_TYPE=binary" >> $GITHUB_ENV
-              echo "::warning::Penumbra produced CLI binaries, not a cdylib (.so). The Android app expects a .so file."
-              # Copy binaries to jniLibs format for artifact upload
-              mkdir -p ./jniLibs/${{ env.TARGET_ABI }}
-              cp -v "$BIN_FILES" ./jniLibs/${{ env.TARGET_ABI }}/
-            else
-              echo "No .so files or executables found in $OUTPUT_DIR"
-              echo "BUILD_TYPE=unknown" >> $GITHUB_ENV
-            fi
+            echo "No libpenumbra_da.so found in $OUTPUT_DIR"
+            echo "BUILD_TYPE=failed" >> $GITHUB_ENV
+            exit 1
           fi
 
       - name: Copy artifact to Android project jniLibs
-        if: env.BUILD_TYPE == 'cdylib'
         run: |
           set -euo pipefail
           SRC="./penumbra/jniLibs/${{ env.TARGET_ABI }}"
@@ -139,16 +127,6 @@ jobs:
           echo "Copied files:"
           ls -la "$DEST"
 
-      - name: Report binary build result
-        if: env.BUILD_TYPE == 'binary'
-        run: |
-          echo "::notice::Penumbra built as CLI binary for ${{ env.TARGET_ABI }}."
-          echo "Binary location: ./penumbra/jniLibs/${{ env.TARGET_ABI }}/"
-          echo "To use on Android, you would need to either:"
-          echo "  1. Modify Penumbra to produce a cdylib (add crate-type = [\"cdylib\"] to Cargo.toml)"
-          echo "  2. Use the binary directly via JNI/exec or a wrapper"
-          ls -la ./penumbra/jniLibs/${{ env.TARGET_ABI }}/
-
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -157,7 +135,7 @@ jobs:
             penumbra/jniLibs/${{ env.TARGET_ABI }}/*
             app/src/main/jniLibs/${{ env.TARGET_ABI }}/*
           retention-days: 30
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Summary
         run: |
@@ -168,7 +146,4 @@ jobs:
           echo "- Rust target: ${{ env.RUST_TARGET }}" >> $GITHUB_STEP_SUMMARY
           echo "- NDK version: ${{ env.NDK_VERSION }}" >> $GITHUB_STEP_SUMMARY
           echo "- Build type: ${{ env.BUILD_TYPE }}" >> $GITHUB_STEP_SUMMARY
-          if [ "${{ env.BUILD_TYPE }}" != "cdylib" ]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "⚠️ **Warning**: Penumbra did not produce a cdylib (.so). The Android app expects a shared library." >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "- Output: libpenumbra_da.so" >> $GITHUB_STEP_SUMMARY
