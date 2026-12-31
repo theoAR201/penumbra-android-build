@@ -1,0 +1,131 @@
+name: Build Penumbra Android arm64
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PENUMBRA_REPO: https://github.com/shomykohai/penumbra
+  # Update this to a specific tag or commit SHA for reproducibility
+  PENUMBRA_REF: v2.0.0
+  TARGET_ABI: arm64-v8a
+  RUST_TARGET: aarch64-linux-android
+  NDK_VERSION: r27c
+
+jobs:
+  build-penumbra-android:
+    name: Build Penumbra for Android arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          cache-key: android-ndk-${{ env.NDK_VERSION }}
+
+      - name: Export ANDROID_NDK_HOME
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME is set to: $ANDROID_NDK_HOME"
+
+      - name: Install Rust via rustup
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.RUST_TARGET }}
+
+      - name: Install cargo-ndk
+        run: |
+          cargo install cargo-ndk --locked
+          echo "cargo-ndk version: $(cargo ndk --version)"
+
+      - name: Clone Penumbra at pinned ref
+        run: |
+          git clone --depth 1 --branch ${{ env.PENUMBRA_REF }} ${{ env.PENUMBRA_REPO }} penumbra
+          cd penumbra
+          echo "PENUMBRA_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
+          echo "Cloned Penumbra at commit: $(git rev-parse HEAD)"
+
+      - name: Build Penumbra for Android arm64
+        working-directory: ./penumbra
+        run: |
+          set -euo pipefail
+          echo "Building for target: ${{ env.RUST_TARGET }}"
+          echo "Output directory: ./jniLibs"
+          cargo ndk -t ${{ env.TARGET_ABI }} -o ./jniLibs build --release --verbose 2>&1
+
+      - name: Verify build output
+        working-directory: ./penumbra
+        run: |
+          set -euo pipefail
+          OUTPUT_DIR="./jniLibs/${{ env.TARGET_ABI }}"
+          echo "Checking output directory: $OUTPUT_DIR"
+          ls -la "$OUTPUT_DIR" || true
+
+          # Check for .so files (cdylib)
+          SO_FILES=$(find "$OUTPUT_DIR" -name "*.so" -type f 2>/dev/null | head -20)
+          if [ -n "$SO_FILES" ]; then
+            echo "Found shared libraries:"
+            echo "$SO_FILES"
+            echo "BUILD_TYPE=cdylib" >> $GITHUB_ENV
+          else
+            # Check for binary executables
+            BIN_FILES=$(find "$OUTPUT_DIR" -type f -executable 2>/dev/null | head -20)
+            if [ -n "$BIN_FILES" ]; then
+              echo "Found executable binaries (not .so files):"
+              echo "$BIN_FILES"
+              echo "BUILD_TYPE=binary" >> $GITHUB_ENV
+              echo "::warning::Penumbra produced CLI binaries, not a cdylib (.so). The Android app expects a .so file."
+            else
+              echo "No .so files or executables found in $OUTPUT_DIR"
+              echo "BUILD_TYPE=unknown" >> $GITHUB_ENV
+            fi
+          fi
+
+      - name: Copy artifact to Android project jniLibs
+        if: env.BUILD_TYPE == 'cdylib'
+        run: |
+          set -euo pipefail
+          SRC="./penumbra/jniLibs/${{ env.TARGET_ABI }}"
+          DEST="./app/src/main/jniLibs/${{ env.TARGET_ABI }}"
+          echo "Copying from $SRC to $DEST"
+          mkdir -p "$DEST"
+          cp -v "$SRC"/*.so "$DEST"/
+          echo "Copied files:"
+          ls -la "$DEST"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: penumbra-android-${{ env.TARGET_ABI }}
+          path: |
+            penumbra/jniLibs/${{ env.TARGET_ABI }}/*
+            app/src/main/jniLibs/${{ env.TARGET_ABI }}/*
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Summary
+        run: |
+          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Penumbra ref: ${{ env.PENUMBRA_REF }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Penumbra commit: ${{ env.PENUMBRA_COMMIT }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Target ABI: ${{ env.TARGET_ABI }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Rust target: ${{ env.RUST_TARGET }}" >> $GITHUB_STEP_SUMMARY
+          echo "- NDK version: ${{ env.NDK_VERSION }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Build type: ${{ env.BUILD_TYPE }}" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ env.BUILD_TYPE }}" != "cdylib" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ **Warning**: Penumbra did not produce a cdylib (.so). The Android app expects a shared library." >> $GITHUB_STEP_SUMMARY
+          fi
