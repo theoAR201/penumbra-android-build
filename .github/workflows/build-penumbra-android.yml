@@ -30,17 +30,30 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Android NDK
-        uses: android-actions/setup-android@v3
-        with:
-          ndk-version: ${{ env.NDK_VERSION }}
-          cache-key: android-ndk-${{ env.NDK_VERSION }}
-        env:
-          ANDROID_SDK_ROOT: ${{ runner.tool_cache }}/android
-      - name: Accept Android licenses
+      - name: Set up Android NDK (manual, pre-accepted licenses)
         run: |
-          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          yes | "${ANDROID_NDK_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          set -euo pipefail
+          NDK_VERSION="${{ env.NDK_VERSION }}"
+          NDK_DIR="${{ runner.tool_cache }}/android/ndk/${NDK_VERSION}"
+          mkdir -p "$(dirname "$NDK_DIR")"
+          
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "Downloading Android NDK $NDK_VERSION..."
+            curl -sSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d "$(dirname "$NDK_DIR")"
+            mv "$(dirname "$NDK_DIR")/android-ndk-${NDK_VERSION}" "$NDK_DIR"
+            rm /tmp/ndk.zip
+          else
+            echo "NDK $NDK_VERSION already cached at $NDK_DIR"
+          fi
+          
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "NDK installed at: $NDK_DIR"
+          
+          # Pre-accept licenses by creating license files
+          mkdir -p "$NDK_DIR/licenses"
+          echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$NDK_DIR/licenses/android-sdk-license"
+          echo "84831b9409646a918e30573bab4c9c91346d8abd" > "$NDK_DIR/licenses/android-sdk-preview-license"
 
       - name: Export ANDROID_NDK_HOME
         run: |
