@@ -60,10 +60,11 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME is set to: $ANDROID_NDK_HOME"
 
-      - name: Install Rust via rustup
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust via rustup (nightly for const_trait_impl)
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: ${{ env.RUST_TARGET }}
+          date: '2026-12-01'
 
       - name: Install cargo-ndk
         run: |
