@@ -78,19 +78,19 @@ jobs:
           echo "PENUMBRA_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
           echo "Cloned Penumbra at commit: $(git rev-parse HEAD)"
 
-      - name: Build Penumbra for Android arm64
+      - name: Build Penumbra for Android arm64 (CLI binary)
         working-directory: ./penumbra
         run: |
           set -euo pipefail
           echo "Building for target: ${{ env.RUST_TARGET }}"
-          echo "Output directory: ./jniLibs"
-          cargo ndk -t ${{ env.TARGET_ABI }} -o ./jniLibs build --release --verbose 2>&1
+          echo "Output directory: ./target/${{ env.RUST_TARGET }}/release"
+          cargo build --target ${{ env.RUST_TARGET }} --release --verbose 2>&1
 
       - name: Verify build output
         working-directory: ./penumbra
         run: |
           set -euo pipefail
-          OUTPUT_DIR="./jniLibs/${{ env.TARGET_ABI }}"
+          OUTPUT_DIR="./target/${{ env.RUST_TARGET }}/release"
           echo "Checking output directory: $OUTPUT_DIR"
           ls -la "$OUTPUT_DIR" || true
 
@@ -100,14 +100,20 @@ jobs:
             echo "Found shared libraries:"
             echo "$SO_FILES"
             echo "BUILD_TYPE=cdylib" >> $GITHUB_ENV
+            # Copy to jniLibs format for consistency
+            mkdir -p ./jniLibs/${{ env.TARGET_ABI }}
+            cp -v "$SO_FILES" ./jniLibs/${{ env.TARGET_ABI }}/
           else
             # Check for binary executables
-            BIN_FILES=$(find "$OUTPUT_DIR" -type f -executable 2>/dev/null | head -20)
+            BIN_FILES=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -executable ! -name "*.d" ! -name "*.rlib" 2>/dev/null | head -20)
             if [ -n "$BIN_FILES" ]; then
               echo "Found executable binaries (not .so files):"
               echo "$BIN_FILES"
               echo "BUILD_TYPE=binary" >> $GITHUB_ENV
               echo "::warning::Penumbra produced CLI binaries, not a cdylib (.so). The Android app expects a .so file."
+              # Copy binaries to jniLibs format for artifact upload
+              mkdir -p ./jniLibs/${{ env.TARGET_ABI }}
+              cp -v "$BIN_FILES" ./jniLibs/${{ env.TARGET_ABI }}/
             else
               echo "No .so files or executables found in $OUTPUT_DIR"
               echo "BUILD_TYPE=unknown" >> $GITHUB_ENV
@@ -120,11 +126,21 @@ jobs:
           set -euo pipefail
           SRC="./penumbra/jniLibs/${{ env.TARGET_ABI }}"
           DEST="./app/src/main/jniLibs/${{ env.TARGET_ABI }}"
-          echo "Copying from $SRC to $DEST"
+          echo "Copying .so files from $SRC to $DEST"
           mkdir -p "$DEST"
           cp -v "$SRC"/*.so "$DEST"/
           echo "Copied files:"
           ls -la "$DEST"
+
+      - name: Report binary build result
+        if: env.BUILD_TYPE == 'binary'
+        run: |
+          echo "::notice::Penumbra built as CLI binary for ${{ env.TARGET_ABI }}."
+          echo "Binary location: ./penumbra/jniLibs/${{ env.TARGET_ABI }}/"
+          echo "To use on Android, you would need to either:"
+          echo "  1. Modify Penumbra to produce a cdylib (add crate-type = [\"cdylib\"] to Cargo.toml)"
+          echo "  2. Use the binary directly via JNI/exec or a wrapper"
+          ls -la ./penumbra/jniLibs/${{ env.TARGET_ABI }}/
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
