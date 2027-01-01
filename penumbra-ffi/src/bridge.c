@@ -158,7 +158,7 @@ static JNIEnv *get_env(void) {
     jint rc = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
     if (rc == JNI_OK) return env;
     if (rc == JNI_EDETACHED) {
-        if ((*g_vm)->AttachCurrentThread(g_vm, (void **)&env, NULL) == JNI_OK) return env;
+        if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) == JNI_OK) return env;
     }
     return NULL;
 }
@@ -446,8 +446,8 @@ static int cb_close_write(size_t ud, int64_t handle) {
 
 /* ---- JNI entry points ---- */
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_setCallbacks(
+jint
+lion_jni_setCallbacks(
     JNIEnv *env, jobject thiz, jobject host) {
     (void)thiz;
     if (host == NULL) {
@@ -532,8 +532,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_setCallbacks(
     return penumbra_set_port_callbacks(&cbs);
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_connect(
+jint
+lion_jni_connect(
     JNIEnv *env, jobject thiz, jbyteArray da, jbyteArray pl, jbyteArray auth,
     jintArray outInfo) {
     (void)thiz;
@@ -600,8 +600,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_connect(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_enterDaMode(
+jint
+lion_jni_enterDaMode(
     JNIEnv *env, jobject thiz, jintArray out) {
     (void)thiz;
     PenumbraError err;
@@ -622,8 +622,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_enterDaMode(
     return (jint)rc;
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_getPartitions(
+jobjectArray
+lion_jni_getPartitions(
     JNIEnv *env, jobject thiz) {
     (void)thiz;
     PenumbraPartition *parts = NULL;
@@ -654,8 +654,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_getPartitions(
     return arr;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_readPartition(
+jint
+lion_jni_readPartition(
     JNIEnv *env, jobject thiz, jstring name, jlong handle) {
     (void)thiz;
     if (name == NULL) return -1;
@@ -670,8 +670,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_readPartition(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_writePartition(
+jint
+lion_jni_writePartition(
     JNIEnv *env, jobject thiz, jstring name, jlong size, jlong handle) {
     (void)thiz;
     if (name == NULL) return -1;
@@ -686,8 +686,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_writePartition(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_erasePartition(
+jint
+lion_jni_erasePartition(
     JNIEnv *env, jobject thiz, jstring name) {
     (void)thiz;
     if (name == NULL) return -1;
@@ -701,8 +701,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_erasePartition(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_flashScatter(
+jint
+lion_jni_flashScatter(
     JNIEnv *env, jobject thiz, jbyteArray scatter) {
     (void)thiz;
     if (scatter == NULL) return -1;
@@ -726,8 +726,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_flashScatter(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reboot(
+jint
+lion_jni_reboot(
     JNIEnv *env, jobject thiz, jint mode) {
     (void)thiz;
     (void)env;
@@ -738,8 +738,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reboot(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_shutdown(
+jint
+lion_jni_shutdown(
     JNIEnv *env, jobject thiz) {
     (void)env;
     (void)thiz;
@@ -750,16 +750,16 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_shutdown(
     return (jint)rc;
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_closeSession(
+jint
+lion_jni_closeSession(
     JNIEnv *env, jobject thiz) {
     (void)env;
     (void)thiz;
     return (jint)penumbra_close();
 }
 
-JNIEXPORT jint JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reset(
+jint
+lion_jni_reset(
     JNIEnv *env, jobject thiz) {
     (void)thiz;
     int rc = penumbra_reset();
@@ -775,8 +775,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reset(
     return (jint)rc;
 }
 
-JNIEXPORT jstring JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_lastError(
+jstring
+lion_jni_lastError(
     JNIEnv *env, jobject thiz) {
     (void)thiz;
     pthread_mutex_lock(&g_err_lock);
@@ -786,8 +786,8 @@ Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_lastError(
     return js;
 }
 
-JNIEXPORT jstring JNICALL
-Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_version(
+jstring
+lion_jni_version(
     JNIEnv *env, jobject thiz) {
     (void)thiz;
     const char *v = penumbra_get_version();

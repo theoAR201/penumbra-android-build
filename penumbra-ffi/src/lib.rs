@@ -764,3 +764,185 @@ pub extern "C" fn penumbra_get_version() -> *const c_char {
         .get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap())
         .as_ptr()
 }
+
+// ---------------------------------------------------------------------------
+// JNI entry points (Android)
+//
+// rustc's cdylib link hides symbols that do not come from Rust (the C bridge
+// in src/bridge.c), so these thin Rust stubs export the JNI names the JVM
+// looks up and forward to the real implementation in C.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "android")]
+mod jni_bridge {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn lion_jni_setCallbacks(env: *mut c_void, thiz: *mut c_void, host: *mut c_void) -> i32;
+        fn lion_jni_connect(
+            env: *mut c_void,
+            thiz: *mut c_void,
+            da: *mut c_void,
+            pl: *mut c_void,
+            auth: *mut c_void,
+            out_info: *mut c_void,
+        ) -> i32;
+        fn lion_jni_enterDaMode(env: *mut c_void, thiz: *mut c_void, out: *mut c_void) -> i32;
+        fn lion_jni_getPartitions(env: *mut c_void, thiz: *mut c_void) -> *mut c_void;
+        fn lion_jni_readPartition(
+            env: *mut c_void,
+            thiz: *mut c_void,
+            name: *mut c_void,
+            handle: i64,
+        ) -> i32;
+        fn lion_jni_writePartition(
+            env: *mut c_void,
+            thiz: *mut c_void,
+            name: *mut c_void,
+            size: i64,
+            handle: i64,
+        ) -> i32;
+        fn lion_jni_erasePartition(
+            env: *mut c_void,
+            thiz: *mut c_void,
+            name: *mut c_void,
+        ) -> i32;
+        fn lion_jni_flashScatter(
+            env: *mut c_void,
+            thiz: *mut c_void,
+            scatter: *mut c_void,
+        ) -> i32;
+        fn lion_jni_reboot(env: *mut c_void, thiz: *mut c_void, mode: i32) -> i32;
+        fn lion_jni_shutdown(env: *mut c_void, thiz: *mut c_void) -> i32;
+        fn lion_jni_closeSession(env: *mut c_void, thiz: *mut c_void) -> i32;
+        fn lion_jni_reset(env: *mut c_void, thiz: *mut c_void) -> i32;
+        fn lion_jni_lastError(env: *mut c_void, thiz: *mut c_void) -> *mut c_void;
+        fn lion_jni_version(env: *mut c_void, thiz: *mut c_void) -> *mut c_void;
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_setCallbacks(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        host: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_setCallbacks(env, thiz, host) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_connect(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        da: *mut c_void,
+        pl: *mut c_void,
+        auth: *mut c_void,
+        out_info: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_connect(env, thiz, da, pl, auth, out_info) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_enterDaMode(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        out: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_enterDaMode(env, thiz, out) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_getPartitions(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> *mut c_void {
+        unsafe { lion_jni_getPartitions(env, thiz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_readPartition(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        name: *mut c_void,
+        handle: i64,
+    ) -> i32 {
+        unsafe { lion_jni_readPartition(env, thiz, name, handle) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_writePartition(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        name: *mut c_void,
+        size: i64,
+        handle: i64,
+    ) -> i32 {
+        unsafe { lion_jni_writePartition(env, thiz, name, size, handle) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_erasePartition(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        name: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_erasePartition(env, thiz, name) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_flashScatter(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        scatter: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_flashScatter(env, thiz, scatter) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reboot(
+        env: *mut c_void,
+        thiz: *mut c_void,
+        mode: i32,
+    ) -> i32 {
+        unsafe { lion_jni_reboot(env, thiz, mode) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_shutdown(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_shutdown(env, thiz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_closeSession(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_closeSession(env, thiz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_reset(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> i32 {
+        unsafe { lion_jni_reset(env, thiz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_lastError(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> *mut c_void {
+        unsafe { lion_jni_lastError(env, thiz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_version(
+        env: *mut c_void,
+        thiz: *mut c_void,
+    ) -> *mut c_void {
+        unsafe { lion_jni_version(env, thiz) }
+    }
+}

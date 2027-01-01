@@ -10,11 +10,6 @@ fn main() {
             .file("src/bridge.c")
             .warnings(true)
             .compile("penumbra_jni_bridge");
-        // Keeps the JNI entry points in the cdylib: nothing in Rust references
-        // them, so the linker would otherwise drop bridge.o from the archive.
-        println!(
-            "cargo:rustc-link-arg=-Wl,--undefined=Java_io_github_theoar201_liontool_backend_nonroot_PenumbraNative_setCallbacks"
-        );
         println!("cargo:rustc-link-lib=log");
     }
 }
