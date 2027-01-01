@@ -116,13 +116,15 @@ jobs:
           echo "Checking output directory: $OUTPUT_DIR"
           ls -la "$OUTPUT_DIR" || true
 
-          SO_FILES=$(find "$OUTPUT_DIR" -name "libpenumbra_da.so" -type f 2>/dev/null | head -5)
-          if [ -n "$SO_FILES" ]; then
+          SO_FILE=$(find "$OUTPUT_DIR" -maxdepth 1 -name "libpenumbra_da.so" -type f 2>/dev/null | head -1)
+          if [ -n "$SO_FILE" ]; then
             echo "Found shared library:"
-            echo "$SO_FILES"
+            echo "$SO_FILE"
+            file "$SO_FILE" || true
+            ls -l "$SO_FILE"
             echo "BUILD_TYPE=cdylib" >> $GITHUB_ENV
             mkdir -p ./jniLibs/${{ env.TARGET_ABI }}
-            cp -v "$SO_FILES" ./jniLibs/${{ env.TARGET_ABI }}/libpenumbra_da.so
+            cp -v "$SO_FILE" ./jniLibs/${{ env.TARGET_ABI }}/libpenumbra_da.so
           else
             echo "No libpenumbra_da.so found in $OUTPUT_DIR"
             echo "BUILD_TYPE=failed" >> $GITHUB_ENV
