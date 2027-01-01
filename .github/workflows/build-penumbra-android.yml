@@ -83,7 +83,9 @@ jobs:
           set -euo pipefail
           mkdir -p penumbra-ffi/src
           cp -r ../penumbra-ffi/Cargo.toml penumbra-ffi/
+          cp -r ../penumbra-ffi/build.rs penumbra-ffi/
           cp -r ../penumbra-ffi/src/lib.rs penumbra-ffi/src/
+          cp -r ../penumbra-ffi/src/bridge.c penumbra-ffi/src/
           
           # Add penumbra-ffi to workspace Cargo.toml by replacing the members array
           if ! grep -q 'penumbra-ffi' Cargo.toml; then
