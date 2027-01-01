@@ -87,8 +87,9 @@ jobs:
           
           # Add penumbra-ffi to workspace Cargo.toml by replacing the members array
           if ! grep -q 'penumbra-ffi' Cargo.toml; then
-            # Use sed to insert penumbra-ffi before the closing bracket of members array
-            sed -i '/^    "tui"$/a\    "penumbra-ffi",' Cargo.toml
+            # Use sed to add comma after "tui" and insert penumbra-ffi
+            sed -i 's/^    "tui"$/    "tui",/' Cargo.toml
+            sed -i '/^    "tui",$/a\    "penumbra-ffi",' Cargo.toml
           fi
           echo "Added penumbra-ffi crate to workspace"
           cat Cargo.toml
