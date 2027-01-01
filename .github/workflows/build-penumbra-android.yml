@@ -85,10 +85,31 @@ jobs:
           cp -r ../penumbra-ffi/Cargo.toml penumbra-ffi/
           cp -r ../penumbra-ffi/src/lib.rs penumbra-ffi/src/
           
-          # Add penumbra-ffi to workspace Cargo.toml using a more robust method
+          # Add penumbra-ffi to workspace Cargo.toml by replacing the members array
           if ! grep -q 'penumbra-ffi' Cargo.toml; then
-            # Create a temporary file with the updated members list
-            awk '/members = \[/{print; print "    \"penumbra-ffi\","; next} 1' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+            cat > /tmp/update_cargo.py << 'PYEOF'
+import sys
+import re
+
+with open('Cargo.toml', 'r') as f:
+    content = f.read()
+
+# Replace the members array
+new_members = '''members = [
+    "core",
+    "core/penumbra-macros",
+    "tui",
+    "penumbra-ffi"
+]'''
+
+content = re.sub(r'members = \[[^\]]*\]', new_members, content, flags=re.DOTALL)
+
+with open('Cargo.toml', 'w') as f:
+    f.write(content)
+
+print("Updated Cargo.toml")
+PYEOF
+            python3 /tmp/update_cargo.py
           fi
           echo "Added penumbra-ffi crate to workspace"
           cat Cargo.toml
