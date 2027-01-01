@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_ushort, c_void, CStr, CString};
 use std::os::raw::c_long;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use libc::{size_t, ssize_t};
 use penumbra::{
@@ -17,7 +17,7 @@ use penumbra::{
     DevInfo, Partition, PartitionKind, StorageType,
 };
 
-static PORT_CALLBACKS: OnceLock<PortCallbacks> = OnceLock::new();
+static PORT_CALLBACKS: OnceLock<Mutex<Option<PortCallbacks>>> = OnceLock::new();
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -93,12 +93,13 @@ pub struct PortCallbacks {
 }
 
 struct CallbackPort {
-    callbacks: &'static PortCallbacks,
+    callbacks: PortCallbacks,
 }
 
 impl CallbackPort {
     fn new() -> Option<Self> {
-        PORT_CALLBACKS.get().map(|cb| Self { callbacks: cb })
+        let guard = PORT_CALLBACKS.get()?.lock().ok()?;
+        guard.clone().map(|cb| Self { callbacks: cb })
     }
 }
 
@@ -218,19 +219,19 @@ impl MtkPort for CallbackPort {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_set_port_callbacks(callbacks: *const PortCallbacks) -> PenumbraError {
     if callbacks.is_null() {
         return PenumbraError::from_str("null callbacks");
     }
     let callbacks = unsafe { &*callbacks };
-    if PORT_CALLBACKS.set(callbacks.clone()).is_err() {
-        return PenumbraError::from_str("callbacks already set");
-    }
+    let lock = PORT_CALLBACKS.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    *guard = Some(callbacks.clone());
     PenumbraError::ok()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_connect(vid: c_ushort, pid: c_ushort, out_info: *mut PenumbraDeviceInfo) -> PenumbraError {
     let Some(mut port) = CallbackPort::new() else {
         return PenumbraError::from_str("port callbacks not set");
@@ -263,7 +264,7 @@ pub extern "C" fn penumbra_connect(vid: c_ushort, pid: c_ushort, out_info: *mut 
     PenumbraError::ok()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_upload_da(da_data: *const u8, da_len: size_t, out_error: *mut PenumbraError) -> c_int {
     let Some(mut port) = CallbackPort::new() else {
         unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
@@ -299,7 +300,7 @@ pub extern "C" fn penumbra_upload_da(da_data: *const u8, da_len: size_t, out_err
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_read_partition(
     name: *const c_char,
     writer: extern "C" fn(user_data: *mut c_void, data: *const u8, len: size_t) -> c_int,
@@ -333,7 +334,7 @@ pub extern "C" fn penumbra_read_partition(
 
     impl<F: FnMut(&[u8]) -> c_int> penumbra::traits::Writer for WriterWrapper<F> {
         fn write(&mut self, buf: &[u8]) -> PenumbraResult<usize> {
-            let ret = (self.f)(buf);
+            let ret = (self.f)(self.user_data, buf.as_ptr(), buf.len());
             if ret == 0 { Ok(buf.len()) } else { Err(penumbra::Error::Port("writer failed".into())) }
         }
         fn flush(&mut self) -> PenumbraResult<()> { Ok(()) }
@@ -359,7 +360,7 @@ pub extern "C" fn penumbra_read_partition(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_write_partition(
     name: *const c_char,
     size: c_ulong,
@@ -419,7 +420,7 @@ pub extern "C" fn penumbra_write_partition(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_erase_partition(
     name: *const c_char,
     progress: extern "C" fn(user_data: *mut c_void, current: c_ulong, total: c_ulong) -> c_int,
@@ -463,7 +464,7 @@ pub extern "C" fn penumbra_erase_partition(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_flash_scatter(
     scatter_data: *const u8,
     scatter_len: size_t,
@@ -563,7 +564,7 @@ pub extern "C" fn penumbra_flash_scatter(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_get_partitions(
     out_partitions: *mut *mut PenumbraPartition,
     out_count: *mut c_int,
@@ -605,7 +606,7 @@ pub extern "C" fn penumbra_get_partitions(
     0
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_free_partitions(partitions: *mut PenumbraPartition, count: c_int) {
     if partitions.is_null() || count <= 0 { return; }
     let slice = unsafe { std::slice::from_raw_parts_mut(partitions, count as usize) };
@@ -617,7 +618,7 @@ pub extern "C" fn penumbra_free_partitions(partitions: *mut PenumbraPartition, c
     unsafe { drop(Vec::from_raw_parts(partitions, count as usize, count as usize)); }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_free_device_info(info: *mut PenumbraDeviceInfo) {
     if info.is_null() { return; }
     unsafe {
@@ -626,7 +627,7 @@ pub extern "C" fn penumbra_free_device_info(info: *mut PenumbraDeviceInfo) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_free_error(error: *mut PenumbraError) {
     if error.is_null() { return; }
     unsafe {
@@ -634,7 +635,7 @@ pub extern "C" fn penumbra_free_error(error: *mut PenumbraError) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_reboot(mode: c_int, out_error: *mut PenumbraError) -> c_int {
     let Some(mut port) = CallbackPort::new() else {
         unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
@@ -665,7 +666,7 @@ pub extern "C" fn penumbra_reboot(mode: c_int, out_error: *mut PenumbraError) ->
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_shutdown(out_error: *mut PenumbraError) -> c_int {
     let Some(mut port) = CallbackPort::new() else {
         unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
@@ -689,7 +690,7 @@ pub extern "C" fn penumbra_shutdown(out_error: *mut PenumbraError) -> c_int {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn penumbra_get_version() -> *const c_char {
     static VERSION: OnceLock<CString> = OnceLock::new();
     VERSION.get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap()).as_ptr()
