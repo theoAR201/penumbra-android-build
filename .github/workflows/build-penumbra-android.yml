@@ -85,11 +85,13 @@ jobs:
           cp -r ../penumbra-ffi/Cargo.toml penumbra-ffi/
           cp -r ../penumbra-ffi/src/lib.rs penumbra-ffi/src/
           
-          # Add penumbra-ffi to workspace
+          # Add penumbra-ffi to workspace Cargo.toml using a more robust method
           if ! grep -q 'penumbra-ffi' Cargo.toml; then
-            sed -i '/members = \[/a\    "penumbra-ffi",' Cargo.toml
+            # Create a temporary file with the updated members list
+            awk '/members = \[/{print; print "    \"penumbra-ffi\","; next} 1' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
           fi
           echo "Added penumbra-ffi crate to workspace"
+          cat Cargo.toml
 
       - name: Build Penumbra FFI cdylib for Android arm64
         working-directory: ./penumbra
