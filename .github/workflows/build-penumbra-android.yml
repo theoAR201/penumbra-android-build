@@ -87,29 +87,8 @@ jobs:
           
           # Add penumbra-ffi to workspace Cargo.toml by replacing the members array
           if ! grep -q 'penumbra-ffi' Cargo.toml; then
-            cat > /tmp/update_cargo.py << 'PYEOF'
-import sys
-import re
-
-with open('Cargo.toml', 'r') as f:
-    content = f.read()
-
-# Replace the members array
-new_members = '''members = [
-    "core",
-    "core/penumbra-macros",
-    "tui",
-    "penumbra-ffi"
-]'''
-
-content = re.sub(r'members = \[[^\]]*\]', new_members, content, flags=re.DOTALL)
-
-with open('Cargo.toml', 'w') as f:
-    f.write(content)
-
-print("Updated Cargo.toml")
-PYEOF
-            python3 /tmp/update_cargo.py
+            # Use sed to insert penumbra-ffi before the closing bracket of members array
+            sed -i '/^    "tui"$/a\    "penumbra-ffi",' Cargo.toml
           fi
           echo "Added penumbra-ffi crate to workspace"
           cat Cargo.toml
