@@ -3,185 +3,230 @@
     SPDX-FileCopyrightText: 2025-2026 Shomy
 */
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_ushort, c_void, CStr, CString};
-use std::os::raw::c_long;
-use std::ptr;
-use std::sync::{Mutex, OnceLock};
+//! C FFI layer around `penumbra-mtk` for use from Android (JNI).
+//!
+//! The host (Kotlin/Android USB Host API) installs a table of callbacks that
+//! perform the actual USB transfers, then calls the exported functions.
+//!
+//! A single `Device` session is kept alive between calls because the MediaTek
+//! Download Agent is a stateful session: after the DA is uploaded it stays
+//! resident and handles all further commands on the same link.
 
-use libc::{size_t, ssize_t};
+use std::ffi::{c_char, c_int, CStr, CString};
+use std::io::{Read, Write};
+use std::ptr;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use penumbra::da::BootMode;
+use penumbra::port::{ConnectionType, MtkPort};
 use penumbra::{
-    da::{BootMode, DaProtocolParams, DownloadProtocol},
-    port::{ConnectionType, MtkPort},
-    device::DeviceBuilder,
-    error::Result as PenumbraResult,
-    DevInfo, Partition, PartitionKind, StorageType,
+    Device, DeviceBuilder, Error as PenumbraErr, PartitionKind, Result as PenumbraResult,
+    StorageKind,
 };
 
-static PORT_CALLBACKS: OnceLock<Mutex<Option<PortCallbacks>>> = OnceLock::new();
+// ---------------------------------------------------------------------------
+// FFI types
+// ---------------------------------------------------------------------------
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 pub struct PenumbraError {
     pub code: c_int,
     pub message: *mut c_char,
 }
 
-impl PenumbraError {
-    fn ok() -> Self {
-        Self { code: 0, message: ptr::null_mut() }
-    }
-
-    fn from_error(err: penumbra::Error) -> Self {
-        let msg = CString::new(err.to_string()).unwrap();
-        Self { code: -1, message: msg.into_raw() }
-    }
-
-    fn from_str(msg: &str) -> Self {
-        let msg = CString::new(msg).unwrap();
-        Self { code: -1, message: msg.into_raw() }
-    }
-}
-
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 pub struct PenumbraDeviceInfo {
-    pub hw_code: c_uint,
-    pub hw_code_str: *mut c_char,
-    pub storage_type: c_int,
-    pub storage_type_str: *mut c_char,
-    pub partition_count: c_int,
+    pub hw_code: u32,
+    pub hw_subcode: u32,
+    pub connection_type: c_int,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
 pub struct PenumbraPartition {
     pub name: *mut c_char,
-    pub start_addr: c_ulong,
-    pub size: c_ulong,
+    pub size: u64,
+    pub address: u64,
     pub kind: c_int,
-    pub is_download: bool,
 }
 
+/// Host-provided transport callbacks. All `user_data` values are opaque
+/// pointers passed back unchanged; `usize` is used instead of `*mut c_void`
+/// so the table is `Send + Sync` without unsafe impls.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct PenumbraScatterPartition {
-    pub name: *mut c_char,
-    pub file: *mut c_char,
-    pub start_addr: c_ulong,
-    pub size: c_ulong,
-    pub is_download: bool,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct PortCallbacks {
-    pub user_data: *mut c_void,
-    pub open: extern "C" fn(user_data: *mut c_void) -> c_int,
-    pub close: extern "C" fn(user_data: *mut c_void) -> c_int,
-    pub read_exact: extern "C" fn(user_data: *mut c_void, buf: *mut u8, len: size_t) -> ssize_t,
-    pub write_all: extern "C" fn(user_data: *mut c_void, buf: *const u8, len: size_t) -> c_int,
-    pub flush: extern "C" fn(user_data: *mut c_void) -> c_int,
-    pub set_timeout: extern "C" fn(user_data: *mut c_void, timeout_ms: c_uint) -> c_int,
-    pub get_timeout: extern "C" fn(user_data: *mut c_void) -> c_uint,
-    pub connection_type: extern "C" fn(user_data: *mut c_void) -> c_int,
-    pub set_connection_type: extern "C" fn(user_data: *mut c_void, conn_type: c_int) -> c_int,
-    pub ctrl_out: extern "C" fn(user_data: *mut c_void, req_type: u8, req: u8, value: c_ushort, index: c_ushort, data: *const u8, len: size_t) -> c_int,
-    pub ctrl_in: extern "C" fn(user_data: *mut c_void, req_type: u8, req: u8, value: c_ushort, index: c_ushort, out_data: *mut u8, len: size_t) -> ssize_t,
-    pub get_baudrate: extern "C" fn(user_data: *mut c_void) -> c_uint,
-    pub get_port_name: extern "C" fn(user_data: *mut c_void, out_buf: *mut c_char, buf_len: size_t) -> c_int,
-    pub reenumerate: extern "C" fn(user_data: *mut c_void, vid: c_ushort, pid: c_ushort) -> c_int,
+    pub user_data: usize,
+    pub open: extern "C" fn(usize) -> c_int,
+    pub close: extern "C" fn(usize) -> c_int,
+    pub read_exact: extern "C" fn(usize, *mut u8, usize) -> isize,
+    pub write_all: extern "C" fn(usize, *const u8, usize) -> c_int,
+    pub flush: extern "C" fn(usize) -> c_int,
+    pub set_timeout: extern "C" fn(usize, u64) -> c_int,
+    pub get_timeout: extern "C" fn(usize) -> u64,
+    pub connection_type: extern "C" fn(usize) -> c_int,
+    pub set_connection_type: extern "C" fn(usize, c_int) -> c_int,
+    pub ctrl_out: extern "C" fn(usize, u8, u8, u16, u16, *const u8, usize) -> c_int,
+    pub ctrl_in: extern "C" fn(usize, u8, u8, u16, u16, *mut u8, usize) -> isize,
+    pub get_baudrate: extern "C" fn(usize) -> u32,
+    pub get_port_name: extern "C" fn(usize, *mut c_char, usize) -> c_int,
+    pub reenumerate: extern "C" fn(usize, u16, u16) -> c_int,
+}
+
+// ---------------------------------------------------------------------------
+// Global state
+// ---------------------------------------------------------------------------
+
+static CALLBACKS: Mutex<Option<PortCallbacks>> = Mutex::new(None);
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+struct Session {
+    // `device` must be declared first: Drop order is declaration order, and the
+    // device borrows the da/pl/auth buffers below, so it has to die first.
+    device: Device<'static, CallbackPort>,
+    _da: Option<Box<[u8]>>,
+    _pl: Option<Box<[u8]>>,
+    _auth: Option<Box<[u8]>>,
+}
+
+// SAFETY: `Device` contains `Rc`-based `DevInfo` (not `Send`). Access is fully
+// serialized through the global `SESSION` mutex, so the session is never
+// touched by two threads at once; moving it between threads is safe.
+unsafe impl Send for Session {}
+
+// ---------------------------------------------------------------------------
+// Callback-backed port
+// ---------------------------------------------------------------------------
+
+fn port_err(msg: &str) -> PenumbraErr {
+    PenumbraErr::Io(std::io::Error::new(std::io::ErrorKind::Other, msg.to_string()))
 }
 
 struct CallbackPort {
-    callbacks: PortCallbacks,
+    cb: PortCallbacks,
+    closed: bool,
 }
 
 impl CallbackPort {
     fn new() -> Option<Self> {
-        let guard = PORT_CALLBACKS.get()?.lock().ok()?;
-        guard.clone().map(|cb| Self { callbacks: cb })
+        CALLBACKS.lock().ok().and_then(|g| *g).map(|cb| Self { cb, closed: false })
+    }
+}
+
+impl Drop for CallbackPort {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = (self.cb.close)(self.cb.user_data);
+            self.closed = true;
+        }
     }
 }
 
 impl MtkPort for CallbackPort {
     fn open(&mut self) -> PenumbraResult<()> {
-        let ret = (self.callbacks.open)(self.callbacks.user_data);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("open failed".into())) }
+        if (self.cb.open)(self.cb.user_data) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("port open failed"))
+        }
     }
 
     fn close(&mut self) -> PenumbraResult<()> {
-        let ret = (self.callbacks.close)(self.callbacks.user_data);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("close failed".into())) }
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if (self.cb.close)(self.cb.user_data) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("port close failed"))
+        }
     }
 
     fn reenumerate(&mut self, vid: u16, pid: u16) -> PenumbraResult<()> {
-        let ret = (self.callbacks.reenumerate)(self.callbacks.user_data, vid, pid);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("reenumerate failed".into())) }
+        if (self.cb.reenumerate)(self.cb.user_data, vid, pid) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("port reenumerate failed"))
+        }
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> PenumbraResult<usize> {
-        let ret = (self.callbacks.read_exact)(self.callbacks.user_data, buf.as_mut_ptr(), buf.len());
-        if ret >= 0 { Ok(ret as usize) } else { Err(penumbra::Error::Port("read failed".into())) }
+        let n = (self.cb.read_exact)(self.cb.user_data, buf.as_mut_ptr(), buf.len());
+        if n < 0 { Err(port_err("port read failed")) } else { Ok(n as usize) }
     }
 
     fn write_all(&mut self, buf: &[u8]) -> PenumbraResult<()> {
-        let ret = (self.callbacks.write_all)(self.callbacks.user_data, buf.as_ptr(), buf.len());
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("write failed".into())) }
+        if (self.cb.write_all)(self.cb.user_data, buf.as_ptr(), buf.len()) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("port write failed"))
+        }
     }
 
     fn flush(&mut self) -> PenumbraResult<()> {
-        let ret = (self.callbacks.flush)(self.callbacks.user_data);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("flush failed".into())) }
+        if (self.cb.flush)(self.cb.user_data) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("port flush failed"))
+        }
     }
 
     fn get_baudrate(&self) -> u32 {
-        (self.callbacks.get_baudrate)(self.callbacks.user_data)
+        (self.cb.get_baudrate)(self.cb.user_data)
     }
 
     fn get_port_name(&self) -> String {
         let mut buf = vec![0u8; 256];
-        let ret = (self.callbacks.get_port_name)(self.callbacks.user_data, buf.as_mut_ptr() as *mut c_char, buf.len());
-        if ret >= 0 {
-            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            String::from_utf8_lossy(&buf[..len]).to_string()
+        let n = (self.cb.get_port_name)(
+            self.cb.user_data,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        );
+        if n <= 0 {
+            return "mtk-usb".to_string();
+        }
+        let len = (n as usize).min(buf.len());
+        let len = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        String::from_utf8_lossy(&buf[..len]).into_owned()
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) -> PenumbraResult<()> {
+        if (self.cb.set_timeout)(self.cb.user_data, timeout.as_millis() as u64) == 0 {
+            Ok(())
         } else {
-            "unknown".to_string()
+            Err(port_err("set_timeout failed"))
         }
     }
 
-    fn set_timeout(&mut self, timeout: std::time::Duration) -> PenumbraResult<()> {
-        let ret = (self.callbacks.set_timeout)(self.callbacks.user_data, timeout.as_millis() as c_uint);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("set_timeout failed".into())) }
-    }
-
-    fn get_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis((self.callbacks.get_timeout)(self.callbacks.user_data) as u64)
+    fn get_timeout(&self) -> Duration {
+        Duration::from_millis((self.cb.get_timeout)(self.cb.user_data))
     }
 
     fn connection_type(&self) -> ConnectionType {
-        match (self.callbacks.connection_type)(self.callbacks.user_data) {
-            0 => ConnectionType::Brom,
+        match (self.cb.connection_type)(self.cb.user_data) {
             1 => ConnectionType::Preloader,
             2 => ConnectionType::Da,
             _ => ConnectionType::Brom,
         }
     }
 
-    fn set_connection_type(&mut self, conn_type: ConnectionType) -> PenumbraResult<()> {
-        let ret = (self.callbacks.set_connection_type)(self.callbacks.user_data, conn_type as c_int);
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("set_connection_type failed".into())) }
+    fn set_connection_type(&mut self, connection_type: ConnectionType) -> PenumbraResult<()> {
+        let v = match connection_type {
+            ConnectionType::Brom => 0,
+            ConnectionType::Preloader => 1,
+            ConnectionType::Da => 2,
+        };
+        if (self.cb.set_connection_type)(self.cb.user_data, v) == 0 {
+            Ok(())
+        } else {
+            Err(port_err("set_connection_type failed"))
+        }
     }
 
-    fn ctrl_out(
-        &mut self,
-        request_type: u8,
-        request: u8,
-        value: u16,
-        index: u16,
-        data: &[u8],
-    ) -> PenumbraResult<()> {
-        let ret = (self.callbacks.ctrl_out)(
-            self.callbacks.user_data,
+    fn ctrl_out(&mut self, request_type: u8, request: u8, value: u16, index: u16, data: &[u8]) -> PenumbraResult<()> {
+        let r = (self.cb.ctrl_out)(
+            self.cb.user_data,
             request_type,
             request,
             value,
@@ -189,20 +234,13 @@ impl MtkPort for CallbackPort {
             data.as_ptr(),
             data.len(),
         );
-        if ret == 0 { Ok(()) } else { Err(penumbra::Error::Port("ctrl_out failed".into())) }
+        if r == 0 { Ok(()) } else { Err(port_err("ctrl_out failed")) }
     }
 
-    fn ctrl_in(
-        &mut self,
-        request_type: u8,
-        request: u8,
-        value: u16,
-        index: u16,
-        len: usize,
-    ) -> PenumbraResult<Vec<u8>> {
+    fn ctrl_in(&mut self, request_type: u8, request: u8, value: u16, index: u16, len: usize) -> PenumbraResult<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        let ret = (self.callbacks.ctrl_in)(
-            self.callbacks.user_data,
+        let n = (self.cb.ctrl_in)(
+            self.cb.user_data,
             request_type,
             request,
             value,
@@ -210,488 +248,515 @@ impl MtkPort for CallbackPort {
             buf.as_mut_ptr(),
             len,
         );
-        if ret >= 0 {
-            buf.truncate(ret as usize);
-            Ok(buf)
-        } else {
-            Err(penumbra::Error::Port("ctrl_in failed".into()))
+        if n < 0 {
+            return Err(port_err("ctrl_in failed"));
         }
+        buf.truncate((n as usize).min(len));
+        Ok(buf)
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn penumbra_set_port_callbacks(callbacks: *const PortCallbacks) -> PenumbraError {
-    if callbacks.is_null() {
-        return PenumbraError::from_str("null callbacks");
-    }
-    let callbacks = unsafe { &*callbacks };
-    let lock = PORT_CALLBACKS.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap();
-    *guard = Some(callbacks.clone());
-    PenumbraError::ok()
-}
+// ---------------------------------------------------------------------------
+// Error / helper plumbing
+// ---------------------------------------------------------------------------
 
-#[unsafe(no_mangle)]
-pub extern "C" fn penumbra_connect(vid: c_ushort, pid: c_ushort, out_info: *mut PenumbraDeviceInfo) -> PenumbraError {
-    let Some(mut port) = CallbackPort::new() else {
-        return PenumbraError::from_str("port callbacks not set");
-    };
-
-    let mut device_builder = DeviceBuilder::new();
-    device_builder = device_builder.vid_pid(vid as u16, pid as u16);
-
-    let device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => return PenumbraError::from_error(e),
-    };
-
-    let hw_code = device.hw_code().unwrap_or(0);
-    let storage_type = device.get_storage_type(&mut port) as c_int;
-
-    let hw_code_str = CString::new(format!("0x{:04X}", hw_code)).unwrap().into_raw();
-    let storage_type_str = CString::new(format!("{:?}", storage_type)).unwrap().into_raw();
-
-    unsafe {
-        (*out_info) = PenumbraDeviceInfo {
-            hw_code,
-            hw_code_str,
-            storage_type,
-            storage_type_str,
-            partition_count: device.partitions(&mut port).len() as c_int,
-        };
+impl PenumbraError {
+    fn ok() -> Self {
+        Self { code: 0, message: ptr::null_mut() }
     }
 
-    PenumbraError::ok()
+    fn msg(message: String) -> Self {
+        let cleaned = message.replace('\0', " ");
+        let message = CString::new(cleaned).map(|c| c.into_raw()).unwrap_or(ptr::null_mut());
+        Self { code: -1, message }
+    }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn penumbra_upload_da(da_data: *const u8, da_len: size_t, out_error: *mut PenumbraError) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
+fn write_error(out: *mut PenumbraError, message: String) {
+    if !out.is_null() {
+        unsafe { *out = PenumbraError::msg(message); }
+    }
+}
 
-    let da_slice = unsafe { std::slice::from_raw_parts(da_data, da_len) };
-    let mut da_entry = match penumbra::hacc::DaEntry::new(da_slice) {
-        Ok(e) => e,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    match protocol.upload_da(&mut port, &mut da_entry) {
-        Ok(()) => {
-            unsafe { *out_error = PenumbraError::ok(); }
+fn ffi(out_error: *mut PenumbraError, f: impl FnOnce() -> Result<(), String>) -> c_int {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = PenumbraError::ok(); }
+            }
             0
         }
-        Err(e) => {
-            unsafe { *out_error = PenumbraError::from_error(e); }
+        Ok(Err(message)) => {
+            write_error(out_error, message);
+            -1
+        }
+        Err(_) => {
+            write_error(out_error, "panic in penumbra-ffi".to_string());
             -1
         }
     }
 }
 
+fn with_session<T>(f: impl FnOnce(&mut Session) -> PenumbraResult<T>) -> Result<T, String> {
+    let mut guard = SESSION.lock().map_err(|_| "session mutex poisoned".to_string())?;
+    let session = guard.as_mut().ok_or_else(|| "not connected".to_string())?;
+    f(session).map_err(|e| e.to_string())
+}
+
+fn make_buffer(data: *const u8, len: usize) -> Option<Box<[u8]>> {
+    if data.is_null() || len == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    Some(slice.to_vec().into_boxed_slice())
+}
+
+/// Creates a `'static` slice view into a boxed buffer.
+///
+/// SAFETY: the caller must keep the returned `Box` alive (stored in `Session`)
+/// for at least as long as the slice is used. Moving the `Box` does not move
+/// its heap allocation, so the pointer stays valid.
+fn static_slice(buf: &Option<Box<[u8]>>) -> Option<&'static [u8]> {
+    buf.as_ref().map(|b| unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) })
+}
+
+// ---------------------------------------------------------------------------
+// Exported API
+// ---------------------------------------------------------------------------
+
+/// Installs the host transport callbacks. Returns 0 on success.
 #[unsafe(no_mangle)]
-pub extern "C" fn penumbra_read_partition(
-    name: *const c_char,
-    writer: extern "C" fn(user_data: *mut c_void, data: *const u8, len: size_t) -> c_int,
-    user_data: *mut c_void,
-    progress: extern "C" fn(user_data: *mut c_void, current: c_ulong, total: c_ulong) -> c_int,
-    progress_user_data: *mut c_void,
-    out_error: *mut PenumbraError,
-) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
-
-    let name = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    struct WriterWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
+pub extern "C" fn penumbra_set_port_callbacks(callbacks: *const PortCallbacks) -> c_int {
+    if callbacks.is_null() {
+        return -1;
     }
-
-    impl<F: FnMut(&[u8]) -> c_int> penumbra::traits::Writer for WriterWrapper<F> {
-        fn write(&mut self, buf: &[u8]) -> PenumbraResult<usize> {
-            let ret = (self.f)(self.user_data, buf.as_ptr(), buf.len());
-            if ret == 0 { Ok(buf.len()) } else { Err(penumbra::Error::Port("writer failed".into())) }
+    let cb = unsafe { *callbacks };
+    match CALLBACKS.lock() {
+        Ok(mut guard) => {
+            *guard = Some(cb);
+            0
         }
-        fn flush(&mut self) -> PenumbraResult<()> { Ok(()) }
-    }
-
-    struct ProgressWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(usize, usize) -> c_int> penumbra::traits::ProgressCallback for ProgressWrapper<F> {
-        fn call(&mut self, current: usize, total: usize) {
-            (self.f)(self.user_data, current as c_ulong, total as c_ulong);
-        }
-    }
-
-    let writer_wrapper = WriterWrapper { f: move |data| writer(user_data, data.as_ptr(), data.len()), user_data };
-    let progress_wrapper = ProgressWrapper { f: move |cur, tot| progress(progress_user_data, cur as c_ulong, tot as c_ulong), user_data: progress_user_data };
-
-    match protocol.read_partition(&mut port, name, writer_wrapper, progress_wrapper) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
+        Err(_) => -1,
     }
 }
 
+/// Connects to the device: opens the port, runs the BROM/Preloader handshake
+/// (`Device::init`) and fills `out_info`. Does NOT upload the DA yet; call
+/// `penumbra_enter_da_mode` for that.
 #[unsafe(no_mangle)]
-pub extern "C" fn penumbra_write_partition(
-    name: *const c_char,
-    size: c_ulong,
-    reader: extern "C" fn(user_data: *mut c_void, buf: *mut u8, len: size_t) -> ssize_t,
-    user_data: *mut c_void,
-    progress: extern "C" fn(user_data: *mut c_void, current: c_ulong, total: c_ulong) -> c_int,
-    progress_user_data: *mut c_void,
+pub extern "C" fn penumbra_connect(
+    da_data: *const u8,
+    da_len: usize,
+    pl_data: *const u8,
+    pl_len: usize,
+    auth_data: *const u8,
+    auth_len: usize,
+    out_info: *mut PenumbraDeviceInfo,
     out_error: *mut PenumbraError,
 ) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
+    ffi(out_error, || {
+        let mut port = CallbackPort::new().ok_or_else(|| "port callbacks not set".to_string())?;
+        <CallbackPort as MtkPort>::open(&mut port).map_err(|e| e.to_string())?;
 
-    let name = unsafe { CStr::from_ptr(name).to_str().unwrap() };
+        let da_buf = make_buffer(da_data, da_len);
+        let pl_buf = make_buffer(pl_data, pl_len);
+        let auth_buf = make_buffer(auth_data, auth_len);
 
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
+        let da_slice = static_slice(&da_buf);
+        let pl_slice = static_slice(&pl_buf);
+        let auth_slice = static_slice(&auth_buf);
 
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    struct ReaderWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(&mut [u8]) -> ssize_t> penumbra::traits::Reader for ReaderWrapper<F> {
-        fn read(&mut self, buf: &mut [u8]) -> PenumbraResult<usize> {
-            let ret = (self.f)(self.user_data, buf.as_mut_ptr(), buf.len());
-            if ret >= 0 { Ok(ret as usize) } else { Err(penumbra::Error::Port("reader failed".into())) }
+        let mut builder = DeviceBuilder::new(port);
+        if let Some(s) = da_slice {
+            builder = builder.with_da_data(s);
         }
-    }
-
-    struct ProgressWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(usize, usize) -> c_int> penumbra::traits::ProgressCallback for ProgressWrapper<F> {
-        fn call(&mut self, current: usize, total: usize) {
-            (self.f)(self.user_data, current as c_ulong, total as c_ulong);
+        if let Some(s) = pl_slice {
+            builder = builder.with_preloader(s);
         }
-    }
+        if let Some(s) = auth_slice {
+            builder = builder.with_auth(s);
+        }
 
-    let reader_wrapper = ReaderWrapper { f: move |buf| reader(user_data, buf.as_mut_ptr(), buf.len()), user_data };
-    let progress_wrapper = ProgressWrapper { f: move |cur, tot| progress(progress_user_data, cur as c_ulong, tot as c_ulong), user_data: progress_user_data };
+        let mut device = builder.build().map_err(|e| e.to_string())?;
+        device.init().map_err(|e| e.to_string())?;
 
-    match protocol.write_partition(&mut port, name, size as usize, reader_wrapper, progress_wrapper) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
-    }
+        let devinfo = device.devinfo();
+        let info = PenumbraDeviceInfo {
+            hw_code: devinfo.hw_code() as u32,
+            hw_subcode: devinfo.hw_subcode() as u32,
+            connection_type: match device.get_connection_type() {
+                ConnectionType::Brom => 0,
+                ConnectionType::Preloader => 1,
+                ConnectionType::Da => 2,
+            },
+        };
+
+        let mut guard = SESSION.lock().map_err(|_| "session mutex poisoned".to_string())?;
+        *guard = Some(Session {
+            device,
+            _da: da_buf,
+            _pl: pl_buf,
+            _auth: auth_buf,
+        });
+
+        if !out_info.is_null() {
+            unsafe { *out_info = info; }
+        }
+        Ok(())
+    })
 }
 
+/// Uploads the DA (if the device is still in BROM/Preloader) and switches to
+/// DA mode. Reports storage kind (0 unknown, 1 emmc, 2 ufs) and partition count.
 #[unsafe(no_mangle)]
-pub extern "C" fn penumbra_erase_partition(
-    name: *const c_char,
-    progress: extern "C" fn(user_data: *mut c_void, current: c_ulong, total: c_ulong) -> c_int,
-    progress_user_data: *mut c_void,
+pub extern "C" fn penumbra_enter_da_mode(
+    out_storage_kind: *mut c_int,
+    out_partition_count: *mut c_int,
     out_error: *mut PenumbraError,
 ) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
-
-    let name = unsafe { CStr::from_ptr(name).to_str().unwrap() };
-
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    struct ProgressWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(usize, usize) -> c_int> penumbra::traits::ProgressCallback for ProgressWrapper<F> {
-        fn call(&mut self, current: usize, total: usize) {
-            (self.f)(self.user_data, current as c_ulong, total as c_ulong);
+    ffi(out_error, || {
+        let (storage_kind, count) = with_session(|s| {
+            s.device.ensure_da_mode()?;
+            let kind = match s.device.get_storage() {
+                Some(StorageKind::Emmc(_)) => 1,
+                Some(StorageKind::Ufs(_)) => 2,
+                None => 0,
+            };
+            let count = s.device.partitions().len() as c_int;
+            Ok((kind, count))
+        })?;
+        if !out_storage_kind.is_null() {
+            unsafe { *out_storage_kind = storage_kind; }
         }
-    }
-
-    let progress_wrapper = ProgressWrapper { f: move |cur, tot| progress(progress_user_data, cur as c_ulong, tot as c_ulong), user_data: progress_user_data };
-
-    match protocol.format_partition(&mut port, name, progress_wrapper) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
-    }
+        if !out_partition_count.is_null() {
+            unsafe { *out_partition_count = count; }
+        }
+        Ok(())
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn penumbra_flash_scatter(
-    scatter_data: *const u8,
-    scatter_len: size_t,
-    reader: extern "C" fn(user_data: *mut c_void, filename: *const c_char, buf: *mut u8, len: size_t) -> ssize_t,
-    reader_user_data: *mut c_void,
-    writer: extern "C" fn(user_data: *mut c_void, data: *const u8, len: size_t) -> c_int,
-    writer_user_data: *mut c_void,
-    progress: extern "C" fn(user_data: *mut c_void, current: c_ulong, total: c_ulong) -> c_int,
-    progress_user_data: *mut c_void,
-    out_error: *mut PenumbraError,
-) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
-
-    let scatter_str = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(scatter_data, scatter_len)) };
-
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    struct ScatterReader<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F> penumbra::traits::ReaderSource for ScatterReader<F>
-    where
-        F: FnMut(&str, &mut [u8]) -> ssize_t,
-    {
-        type Reader = ScatterReaderInner<F>;
-
-        fn open(&mut self, name: &str) -> PenumbraResult<Self::Reader> {
-            Ok(ScatterReaderInner { f: &mut self.f, name: name.to_string(), user_data: self.user_data })
-        }
-    }
-
-    struct ScatterReaderInner<'a, F> {
-        f: &'a mut F,
-        name: String,
-        user_data: *mut c_void,
-    }
-
-    impl<'a, F: FnMut(&str, &mut [u8]) -> ssize_t> penumbra::traits::Reader for ScatterReaderInner<'a, F> {
-        fn read(&mut self, buf: &mut [u8]) -> PenumbraResult<usize> {
-            let c_name = CString::new(&self.name).unwrap();
-            let ret = (self.f)(c_name.as_ptr(), buf.as_mut_ptr(), buf.len());
-            if ret >= 0 { Ok(ret as usize) } else { Err(penumbra::Error::Port("scatter reader failed".into())) }
-        }
-    }
-
-    struct WriterWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(&[u8]) -> c_int> penumbra::traits::Writer for WriterWrapper<F> {
-        fn write(&mut self, buf: &[u8]) -> PenumbraResult<usize> {
-            let ret = (self.f)(buf);
-            if ret == 0 { Ok(buf.len()) } else { Err(penumbra::Error::Port("writer failed".into())) }
-        }
-        fn flush(&mut self) -> PenumbraResult<()> { Ok(()) }
-    }
-
-    struct ProgressWrapper<F> {
-        f: F,
-        user_data: *mut c_void,
-    }
-
-    impl<F: FnMut(usize, usize) -> c_int> penumbra::traits::ProgressCallback for ProgressWrapper<F> {
-        fn call(&mut self, current: usize, total: usize) {
-            (self.f)(self.user_data, current as c_ulong, total as c_ulong);
-        }
-    }
-
-    let reader_wrapper = ScatterReader {
-        f: move |name, buf| {
-            let c_name = CString::new(name).unwrap();
-            reader(reader_user_data, c_name.as_ptr(), buf.as_mut_ptr(), buf.len())
-        },
-        user_data: reader_user_data,
-    };
-    let writer_wrapper = WriterWrapper { f: move |data| writer(writer_user_data, data.as_ptr(), data.len()), user_data: writer_user_data };
-    let progress_wrapper = ProgressWrapper { f: move |cur, tot| progress(progress_user_data, cur as c_ulong, tot as c_ulong), user_data: progress_user_data };
-
-    match protocol.flash_scatter(&mut port, scatter_str, reader_wrapper, writer_wrapper, progress_wrapper) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
-    }
-}
-
+/// Returns the partition list. Free with `penumbra_free_partitions`.
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_get_partitions(
     out_partitions: *mut *mut PenumbraPartition,
     out_count: *mut c_int,
     out_error: *mut PenumbraError,
 ) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
+    ffi(out_error, || {
+        let parts = with_session(|s| {
+            s.device.ensure_da_mode()?;
+            Ok(s.device.partitions())
+        })?;
 
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
+        let mut converted: Vec<PenumbraPartition> = Vec::with_capacity(parts.len());
+        for p in parts {
+            let name = CString::new(p.name.replace('\0', " "))
+                .map(|c| c.into_raw())
+                .unwrap_or(ptr::null_mut());
+            let kind = match p.kind {
+                PartitionKind::Emmc(_) => 0,
+                PartitionKind::Ufs(_) => 1,
+                PartitionKind::Unknown => 2,
+            };
+            converted.push(PenumbraPartition {
+                name,
+                size: p.size as u64,
+                address: p.address,
+                kind,
+            });
+        }
 
-    let partitions = device.partitions(&mut port);
-    let count = partitions.len();
+        let count = converted.len() as c_int;
+        let boxed = converted.into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut PenumbraPartition;
 
-    let mut c_partitions: Vec<PenumbraPartition> = Vec::with_capacity(count);
-    for p in partitions {
-        let name = CString::new(p.name).unwrap().into_raw();
-        c_partitions.push(PenumbraPartition {
-            name,
-            start_addr: p.start as c_ulong,
-            size: p.size as c_ulong,
-            kind: p.kind as c_int,
-            is_download: p.is_download,
-        });
-    }
-
-    let ptr = c_partitions.as_mut_ptr();
-    std::mem::forget(c_partitions);
-
-    unsafe {
-        *out_partitions = ptr;
-        *out_count = count as c_int;
-        *out_error = PenumbraError::ok();
-    }
-    0
+        if !out_partitions.is_null() {
+            unsafe { *out_partitions = ptr; }
+        }
+        if !out_count.is_null() {
+            unsafe { *out_count = count; }
+        }
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_free_partitions(partitions: *mut PenumbraPartition, count: c_int) {
-    if partitions.is_null() || count <= 0 { return; }
-    let slice = unsafe { std::slice::from_raw_parts_mut(partitions, count as usize) };
-    for p in slice {
+    if partitions.is_null() || count <= 0 {
+        return;
+    }
+    let mut boxed = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(partitions, count as usize)) };
+    for p in boxed.iter_mut() {
         if !p.name.is_null() {
             unsafe { drop(CString::from_raw(p.name)); }
+            p.name = ptr::null_mut();
         }
     }
-    unsafe { drop(Vec::from_raw_parts(partitions, count as usize, count as usize)); }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn penumbra_free_device_info(info: *mut PenumbraDeviceInfo) {
-    if info.is_null() { return; }
-    unsafe {
-        if !(*info).hw_code_str.is_null() { drop(CString::from_raw((*info).hw_code_str)); }
-        if !(*info).storage_type_str.is_null() { drop(CString::from_raw((*info).storage_type_str)); }
-    }
+    drop(boxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_free_error(error: *mut PenumbraError) {
-    if error.is_null() { return; }
+    if error.is_null() {
+        return;
+    }
     unsafe {
-        if !(*error).message.is_null() { drop(CString::from_raw((*error).message)); }
+        if !(*error).message.is_null() {
+            drop(CString::from_raw((*error).message));
+            (*error).message = ptr::null_mut();
+        }
     }
 }
 
+struct CallbackWriter {
+    write_fp: extern "C" fn(usize, *const u8, usize) -> isize,
+    user_data: usize,
+    handle: i64,
+    close_fp: Option<extern "C" fn(usize, i64) -> c_int>,
+}
+
+impl Write for CallbackWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = (self.write_fp)(self.user_data, buf.as_ptr(), buf.len());
+        if n < 0 {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "callback write failed"))
+        } else {
+            Ok((n as usize).min(buf.len()))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for CallbackWriter {
+    fn drop(&mut self) {
+        if let Some(close) = self.close_fp {
+            let _ = close(self.user_data, self.handle);
+        }
+    }
+}
+
+struct CallbackReader {
+    read_fp: extern "C" fn(usize, *mut u8, usize) -> isize,
+    user_data: usize,
+    handle: i64,
+    close_fp: Option<extern "C" fn(usize, i64) -> c_int>,
+}
+
+impl Read for CallbackReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.read_fp)(self.user_data, buf.as_mut_ptr(), buf.len());
+        if n < 0 {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "callback read failed"))
+        } else {
+            Ok((n as usize).min(buf.len()))
+        }
+    }
+}
+
+impl Drop for CallbackReader {
+    fn drop(&mut self) {
+        if let Some(close) = self.close_fp {
+            let _ = close(self.user_data, self.handle);
+        }
+    }
+}
+
+/// Reads a partition, streaming data to the `write` callback and progress to
+/// the `progress` callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_read_partition(
+    name: *const c_char,
+    write_fp: extern "C" fn(usize, *const u8, usize) -> isize,
+    write_ud: usize,
+    progress_fp: extern "C" fn(usize, usize, usize),
+    progress_ud: usize,
+    out_error: *mut PenumbraError,
+) -> c_int {
+    ffi(out_error, || {
+        if name.is_null() {
+            return Err("name is null".to_string());
+        }
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "invalid partition name".to_string())?;
+        let writer = CallbackWriter { write_fp, user_data: write_ud, handle: 0, close_fp: None };
+        let mut progress = move |current: usize, total: usize| {
+            progress_fp(progress_ud, current, total);
+        };
+        with_session(|s| s.device.read_partition(name, writer, &mut progress))
+    })
+}
+
+/// Writes a partition from the `read` callback (returns bytes read, 0 at EOF).
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_write_partition(
+    name: *const c_char,
+    size: u64,
+    read_fp: extern "C" fn(usize, *mut u8, usize) -> isize,
+    read_ud: usize,
+    progress_fp: extern "C" fn(usize, usize, usize),
+    progress_ud: usize,
+    out_error: *mut PenumbraError,
+) -> c_int {
+    ffi(out_error, || {
+        if name.is_null() {
+            return Err("name is null".to_string());
+        }
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "invalid partition name".to_string())?;
+        let reader = CallbackReader { read_fp, user_data: read_ud, handle: 0, close_fp: None };
+        let mut progress = move |current: usize, total: usize| {
+            progress_fp(progress_ud, current, total);
+        };
+        with_session(|s| s.device.write_partition(name, size as usize, reader, &mut progress))
+    })
+}
+
+/// Erases (formats) a partition.
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_erase_partition(
+    name: *const c_char,
+    progress_fp: extern "C" fn(usize, usize, usize),
+    progress_ud: usize,
+    out_error: *mut PenumbraError,
+) -> c_int {
+    ffi(out_error, || {
+        if name.is_null() {
+            return Err("name is null".to_string());
+        }
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "invalid partition name".to_string())?;
+        let mut progress = move |current: usize, total: usize| {
+            progress_fp(progress_ud, current, total);
+        };
+        with_session(|s| s.device.erase_partition(name, &mut progress))
+    })
+}
+
+/// Flashes using a scatter file. The host supplies callbacks to open/read/close
+/// input images and open/write/close output files (readback).
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_flash_scatter(
+    scatter_data: *const u8,
+    scatter_len: usize,
+    open_read: extern "C" fn(usize, *const c_char, *mut u64) -> i64,
+    read_fp: extern "C" fn(usize, i64, *mut u8, usize) -> isize,
+    close_read: extern "C" fn(usize, i64) -> c_int,
+    open_write: extern "C" fn(usize, *const c_char) -> i64,
+    write_fp: extern "C" fn(usize, i64, *const u8, usize) -> isize,
+    close_write: extern "C" fn(usize, i64) -> c_int,
+    io_ud: usize,
+    progress_fp: extern "C" fn(usize, usize, usize),
+    progress_ud: usize,
+    out_error: *mut PenumbraError,
+) -> c_int {
+    ffi(out_error, || {
+        if scatter_data.is_null() || scatter_len == 0 {
+            return Err("scatter data is empty".to_string());
+        }
+        let scatter_bytes = unsafe { std::slice::from_raw_parts(scatter_data, scatter_len) };
+        let scatter = std::str::from_utf8(scatter_bytes)
+            .map_err(|_| "scatter data is not UTF-8".to_string())?;
+
+        let reader_source = move |file_name: &str| -> PenumbraResult<(CallbackReader, usize)> {
+            let c_name = CString::new(file_name)
+                .map_err(|_| port_err("invalid file name"))?;
+            let mut size: u64 = 0;
+            let handle = open_read(io_ud, c_name.as_ptr(), &mut size);
+            if handle < 0 {
+                return Err(port_err("failed to open scatter input file"));
+            }
+            Ok((
+                CallbackReader {
+                    read_fp,
+                    user_data: io_ud,
+                    handle,
+                    close_fp: Some(close_read),
+                },
+                size as usize,
+            ))
+        };
+
+        let writer_sink = move |file_name: &str| -> PenumbraResult<CallbackWriter> {
+            let c_name = CString::new(file_name)
+                .map_err(|_| port_err("invalid file name"))?;
+            let handle = open_write(io_ud, c_name.as_ptr());
+            if handle < 0 {
+                return Err(port_err("failed to open scatter output file"));
+            }
+            Ok(CallbackWriter {
+                write_fp,
+                user_data: io_ud,
+                handle,
+                close_fp: Some(close_write),
+            })
+        };
+
+        let mut progress = move |current: usize, total: usize| {
+            progress_fp(progress_ud, current, total);
+        };
+
+        with_session(|s| {
+            s.device.flash_scatter(
+                scatter,
+                reader_source,
+                writer_sink,
+                &mut progress,
+            )
+        })
+    })
+}
+
+/// Reboots the device. Mode: 0 Normal, 1 Fastboot, 2 Meta, 3 Test, 4 HomeScreen.
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_reboot(mode: c_int, out_error: *mut PenumbraError) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
+    ffi(out_error, || {
+        let boot_mode = match mode {
+            1 => BootMode::Fastboot,
+            2 => BootMode::Meta,
+            3 => BootMode::Test,
+            4 => BootMode::HomeScreen,
+            _ => BootMode::Normal,
+        };
+        with_session(|s| s.device.reboot(boot_mode))
+    })
+}
 
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
+/// Powers down the device / closes the DA session.
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_shutdown(out_error: *mut PenumbraError) -> c_int {
+    ffi(out_error, || with_session(|s| s.device.shutdown()))
+}
 
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let boot_mode = match mode {
-        0 => BootMode::Normal,
-        1 => BootMode::Fastboot,
-        2 => BootMode::Meta,
-        _ => BootMode::Normal,
-    };
-
-    match protocol.reboot(&mut port, boot_mode) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
+/// Drops the session (and closes the port via its Drop impl).
+#[unsafe(no_mangle)]
+pub extern "C" fn penumbra_close() -> c_int {
+    match SESSION.lock() {
+        Ok(mut guard) => {
+            *guard = None;
+            0
+        }
+        Err(_) => -1,
     }
 }
 
+/// Drops the session and clears the callback table.
 #[unsafe(no_mangle)]
-pub extern "C" fn penumbra_shutdown(out_error: *mut PenumbraError) -> c_int {
-    let Some(mut port) = CallbackPort::new() else {
-        unsafe { *out_error = PenumbraError::from_str("port callbacks not set"); return -1; }
-    };
-
-    let mut device_builder = DeviceBuilder::new();
-    let mut device = match device_builder.build_with_port(&mut port) {
-        Ok(d) => d,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    let protocol = device.get_download_protocol(&mut port);
-    let mut protocol = match protocol {
-        Ok(p) => p,
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); return -1; } }
-    };
-
-    match protocol.shutdown(&mut port) {
-        Ok(()) => { unsafe { *out_error = PenumbraError::ok(); } 0 }
-        Err(e) => { unsafe { *out_error = PenumbraError::from_error(e); } -1 }
-    }
+pub extern "C" fn penumbra_reset() -> c_int {
+    let _ = SESSION.lock().map(|mut g| *g = None);
+    let _ = CALLBACKS.lock().map(|mut g| *g = None);
+    0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_get_version() -> *const c_char {
-    static VERSION: OnceLock<CString> = OnceLock::new();
-    VERSION.get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap()).as_ptr()
+    static VERSION: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap())
+        .as_ptr()
 }
