@@ -62,8 +62,8 @@ jobs:
       - name: Install Rust via rustup (nightly for const_trait_impl)
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-12-31
           targets: ${{ env.RUST_TARGET }}
-          date: '2026-12-01'
 
       - name: Install cargo-ndk
         run: |

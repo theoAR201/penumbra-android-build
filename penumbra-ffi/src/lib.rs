@@ -509,7 +509,7 @@ pub extern "C" fn penumbra_free_error(error: *mut PenumbraError) {
 }
 
 struct CallbackWriter {
-    write_fp: extern "C" fn(usize, *const u8, usize) -> isize,
+    write_fp: extern "C" fn(usize, i64, *const u8, usize) -> isize,
     user_data: usize,
     handle: i64,
     close_fp: Option<extern "C" fn(usize, i64) -> c_int>,
@@ -517,7 +517,7 @@ struct CallbackWriter {
 
 impl Write for CallbackWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = (self.write_fp)(self.user_data, buf.as_ptr(), buf.len());
+        let n = (self.write_fp)(self.user_data, self.handle, buf.as_ptr(), buf.len());
         if n < 0 {
             Err(std::io::Error::new(std::io::ErrorKind::Other, "callback write failed"))
         } else {
@@ -539,7 +539,7 @@ impl Drop for CallbackWriter {
 }
 
 struct CallbackReader {
-    read_fp: extern "C" fn(usize, *mut u8, usize) -> isize,
+    read_fp: extern "C" fn(usize, i64, *mut u8, usize) -> isize,
     user_data: usize,
     handle: i64,
     close_fp: Option<extern "C" fn(usize, i64) -> c_int>,
@@ -547,7 +547,7 @@ struct CallbackReader {
 
 impl Read for CallbackReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = (self.read_fp)(self.user_data, buf.as_mut_ptr(), buf.len());
+        let n = (self.read_fp)(self.user_data, self.handle, buf.as_mut_ptr(), buf.len());
         if n < 0 {
             Err(std::io::Error::new(std::io::ErrorKind::Other, "callback read failed"))
         } else {
@@ -565,11 +565,13 @@ impl Drop for CallbackReader {
 }
 
 /// Reads a partition, streaming data to the `write` callback and progress to
-/// the `progress` callback.
+/// the `progress` callback. `handle` is passed through unchanged to `write_fp`
+/// (e.g. a file descriptor opened by the host).
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_read_partition(
     name: *const c_char,
-    write_fp: extern "C" fn(usize, *const u8, usize) -> isize,
+    handle: i64,
+    write_fp: extern "C" fn(usize, i64, *const u8, usize) -> isize,
     write_ud: usize,
     progress_fp: extern "C" fn(usize, usize, usize),
     progress_ud: usize,
@@ -582,7 +584,7 @@ pub extern "C" fn penumbra_read_partition(
         let name = unsafe { CStr::from_ptr(name) }
             .to_str()
             .map_err(|_| "invalid partition name".to_string())?;
-        let writer = CallbackWriter { write_fp, user_data: write_ud, handle: 0, close_fp: None };
+        let writer = CallbackWriter { write_fp, user_data: write_ud, handle, close_fp: None };
         let mut progress = move |current: usize, total: usize| {
             progress_fp(progress_ud, current, total);
         };
@@ -591,11 +593,13 @@ pub extern "C" fn penumbra_read_partition(
 }
 
 /// Writes a partition from the `read` callback (returns bytes read, 0 at EOF).
+/// `handle` is passed through unchanged to `read_fp`.
 #[unsafe(no_mangle)]
 pub extern "C" fn penumbra_write_partition(
     name: *const c_char,
     size: u64,
-    read_fp: extern "C" fn(usize, *mut u8, usize) -> isize,
+    handle: i64,
+    read_fp: extern "C" fn(usize, i64, *mut u8, usize) -> isize,
     read_ud: usize,
     progress_fp: extern "C" fn(usize, usize, usize),
     progress_ud: usize,
@@ -608,7 +612,7 @@ pub extern "C" fn penumbra_write_partition(
         let name = unsafe { CStr::from_ptr(name) }
             .to_str()
             .map_err(|_| "invalid partition name".to_string())?;
-        let reader = CallbackReader { read_fp, user_data: read_ud, handle: 0, close_fp: None };
+        let reader = CallbackReader { read_fp, user_data: read_ud, handle, close_fp: None };
         let mut progress = move |current: usize, total: usize| {
             progress_fp(progress_ud, current, total);
         };
